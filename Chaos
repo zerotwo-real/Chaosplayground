@@ -1,0 +1,930 @@
+-- Chaos Playground utility script (Luau, executor environment)
+-- Needs for learn/spam: hookmetamethod, getnamecallmethod, checkcaller, newcclosure.
+-- Optional: setfflag/getfflag (desync only), gethui (UI parent).
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local StarterGui = game:GetService("StarterGui")
+local localPlayer = Players.LocalPlayer
+
+-- Re-execution: unload the previous instance first so hooks and panels don't stack.
+local env = (getgenv and getgenv()) or _G
+if env.ChaosUnload then pcall(env.ChaosUnload) end
+
+local alive = true
+local connections = {}
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+--------------------------------------------------------------------------
+-- Config. nil = unknown, the feature stays gated until it is filled in.
+--------------------------------------------------------------------------
+local Config = {
+	Build = "unset", -- put the game's place version here once checked
+
+	-- Desync: FFlag name/values depend on executor and client build.
+	-- Source: none yet. DesyncOffValue may stay nil if getfflag exists (the
+	-- value read before enabling is restored instead).
+	DesyncFlag = nil,
+	DesyncOnValue = nil,
+	DesyncOffValue = nil,
+
+	HitboxSize = Vector3.new(12, 12, 12), -- assumption, tune in game
+	HitboxTransparency = 0.8,
+	SpamInterval = 0.05, -- seconds between replays, uncalibrated
+	GunInterval = 0.1, -- fallback fireRate seen in WeaponConfig's default; real per-weapon value is unconfirmed
+	-- Confirmed from decompiled GunsClient (recon, 2026-12-20, PlaceVersion 12102):
+	-- ReplicatedStorage.WeaponShoot:FireServer(weaponName: string, origin: Vector3, direction: Vector3)
+	GunRemoteName = "WeaponShoot",
+	GunWeaponNames = { "Ak47", "Daemon", "Deagle" }, -- from GunsClient's weapon table
+	MaxSpamFailures = 5, -- consecutive failed replays before spam stops
+	LearnIdleSeconds = 1, -- idle sampling to find background remote noise
+	LearnWindowSeconds = 6,
+
+	Keys = {
+		LearnKnife = Enum.KeyCode.F1,
+		ToggleKnife = Enum.KeyCode.F2,
+		LearnDropKick = Enum.KeyCode.F3,
+		ToggleDropKick = Enum.KeyCode.F4,
+		ToggleHitbox = Enum.KeyCode.F5,
+		Optimize = Enum.KeyCode.F6,
+		ToggleDesync = Enum.KeyCode.F7,
+		ScanGuns = Enum.KeyCode.F8,
+		TeleportNearest = Enum.KeyCode.T,
+		TeleportCycle = Enum.KeyCode.Y,
+		SavePosition = Enum.KeyCode.G,
+		ReturnPosition = Enum.KeyCode.H,
+		LearnGun = Enum.KeyCode.Z,
+		ToggleGun = Enum.KeyCode.X,
+		ToggleRemoteLog = Enum.KeyCode.L,
+		GrabTools = Enum.KeyCode.B,
+	},
+}
+
+local function notify(text)
+	print("[Chaos] " .. text)
+	pcall(StarterGui.SetCore, StarterGui, "SendNotification", {
+		Title = "Chaos", Text = text, Duration = 3,
+	})
+end
+
+local function getRoot(player)
+	local character = player and player.Character
+	if not character then return nil end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then return root end
+	return nil
+end
+
+local function isAlive(player)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	return humanoid ~= nil and humanoid.Health > 0
+end
+
+--------------------------------------------------------------------------
+-- Remote capture. Idle sampling first so background remotes (movement,
+-- pings) are ignored, then the first new remote during the action wins.
+--------------------------------------------------------------------------
+local hasHook = hookmetamethod ~= nil and getnamecallmethod ~= nil
+	and checkcaller ~= nil and newcclosure ~= nil
+
+local learn = { kind = nil, phase = nil, token = 0, noise = {} }
+local logging = false
+local logData = {} -- [remote] = { count, method, args } (first call's args kept)
+local captured = { knife = nil, dropkick = nil }
+local oldNamecall
+
+if hasHook then
+	oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+		-- No Instance method calls in here: they would re-enter this hook and
+		-- overwrite the namecall method before oldNamecall runs.
+		if alive and (learn.kind or logging) then
+			local method = getnamecallmethod()
+			if (method == "FireServer" or method == "InvokeServer")
+				and typeof(self) == "Instance" and not checkcaller() then
+				if logging then
+					local entry = logData[self]
+					if not entry then
+						entry = { count = 0, method = method, args = table.pack(...) }
+						logData[self] = entry
+					end
+					entry.count += 1
+				end
+				if learn.kind then
+					if learn.phase == "sampling" then
+						learn.noise[self] = true
+					elseif learn.phase == "armed" and not learn.noise[self] then
+						local kind = learn.kind
+						captured[kind] = { remote = self, method = method, args = table.pack(...) }
+						learn.kind, learn.phase = nil, nil
+						task.defer(function()
+							notify(("Captured %s: %s (%d args)"):format(
+								kind, self:GetFullName(), captured[kind].args.n))
+						end)
+					end
+				end
+			end
+		end
+		return oldNamecall(self, ...)
+	end))
+end
+
+local function startLearn(kind)
+	if not hasHook then
+		notify("Executor lacks hookmetamethod/getnamecallmethod/checkcaller/newcclosure")
+		return
+	end
+	learn.token += 1
+	local token = learn.token
+	learn.kind, learn.phase, learn.noise = kind, "sampling", {}
+	notify(("Learning %s: stay idle for %ds"):format(kind, Config.LearnIdleSeconds))
+	task.delay(Config.LearnIdleSeconds, function()
+		if learn.token ~= token or not alive then return end
+		learn.phase = "armed"
+		notify(("Now do the %s action once (%ds)"):format(kind, Config.LearnWindowSeconds))
+		task.delay(Config.LearnWindowSeconds, function()
+			if learn.token == token and learn.kind == kind then
+				learn.kind, learn.phase = nil, nil
+				notify("Learn timed out, nothing captured for " .. kind)
+			end
+		end)
+	end)
+end
+
+--------------------------------------------------------------------------
+-- Spam (knife / drop kick): replays the captured call.
+--------------------------------------------------------------------------
+local spamming = { knife = false, dropkick = false, gun = false }
+local accumulators = { knife = 0, dropkick = 0, gun = 0 }
+local inFlight = { knife = false, dropkick = false, gun = false }
+local failures = { knife = 0, dropkick = 0, gun = 0 }
+
+local function recordResult(kind, ok, err)
+	if ok then
+		failures[kind] = 0
+		return
+	end
+	failures[kind] += 1
+	warn(("[Chaos] %s replay failed: %s"):format(kind, tostring(err)))
+	if failures[kind] >= Config.MaxSpamFailures then
+		spamming[kind] = false
+		notify(kind .. " spam stopped after repeated failures")
+	end
+end
+
+local function replay(kind)
+	local entry = captured[kind]
+	if not entry then return end
+	if not entry.remote.Parent then
+		spamming[kind] = false
+		notify(kind .. " remote is gone, spam stopped. Learn it again")
+		return
+	end
+	local remote, args = entry.remote, entry.args
+	if entry.method == "FireServer" then
+		recordResult(kind, pcall(remote.FireServer, remote, table.unpack(args, 1, args.n)))
+	else
+		if inFlight[kind] then return end -- InvokeServer yields; never pile up
+		inFlight[kind] = true
+		task.spawn(function()
+			local ok, err = pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n))
+			inFlight[kind] = false
+			recordResult(kind, ok, err)
+		end)
+	end
+end
+
+local function toggleSpam(kind)
+	if not captured[kind] then
+		notify("No captured call for " .. kind .. ", learn it first")
+		return
+	end
+	spamming[kind] = not spamming[kind]
+	failures[kind] = 0
+	accumulators[kind] = 0
+	notify(kind .. " spam: " .. (spamming[kind] and "ON" or "OFF"))
+end
+
+connect(RunService.Heartbeat, function(dt)
+	for kind, active in pairs(spamming) do
+		if active then
+			accumulators[kind] += dt
+			local interval = kind == "gun" and Config.GunInterval or Config.SpamInterval
+			if accumulators[kind] >= interval then
+				accumulators[kind] = 0
+				replay(kind)
+			end
+		end
+	end
+end)
+
+--------------------------------------------------------------------------
+-- Hitbox expander (client-side size change of other players' root parts).
+--------------------------------------------------------------------------
+local hitboxOn = false
+local originals = setmetatable({}, { __mode = "k" }) -- parts of left players can be collected
+
+local function restoreHitboxes()
+	for part, data in pairs(originals) do
+		if part.Parent then
+			part.Size = data.Size
+			part.Transparency = data.Transparency
+			part.CanCollide = data.CanCollide
+		end
+	end
+	table.clear(originals)
+end
+
+local function toggleHitbox()
+	hitboxOn = not hitboxOn
+	if not hitboxOn then restoreHitboxes() end
+	notify("Hitbox: " .. (hitboxOn and "ON" or "OFF"))
+end
+
+connect(RunService.Heartbeat, function()
+	if not hitboxOn then return end
+	local size = Config.HitboxSize
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= localPlayer then
+			local root = getRoot(player)
+			if root then
+				if not originals[root] then
+					originals[root] = {
+						Size = root.Size,
+						Transparency = root.Transparency,
+						CanCollide = root.CanCollide,
+					}
+				end
+				if root.Size ~= size then root.Size = size end
+				if root.Transparency ~= Config.HitboxTransparency then
+					root.Transparency = Config.HitboxTransparency
+				end
+				if root.CanCollide then root.CanCollide = false end
+			end
+		end
+	end
+end)
+
+--------------------------------------------------------------------------
+-- Teleports
+--------------------------------------------------------------------------
+local savedCFrame = nil
+local cycleIndex = 0
+
+local function teleportTo(cframe)
+	local root = getRoot(localPlayer)
+	if not root then notify("No character") return end
+	root.CFrame = cframe
+end
+
+local function livePlayers()
+	local list = {}
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= localPlayer and getRoot(player) and isAlive(player) then
+			table.insert(list, player)
+		end
+	end
+	table.sort(list, function(a, b) return a.Name:lower() < b.Name:lower() end) -- stable cycle order
+	return list
+end
+
+local function teleportNearest()
+	local myRoot = getRoot(localPlayer)
+	if not myRoot then notify("No character") return end
+	local best, bestDist = nil, math.huge
+	for _, player in ipairs(livePlayers()) do
+		local root = getRoot(player)
+		local dist = (root.Position - myRoot.Position).Magnitude
+		if dist < bestDist then best, bestDist = root, dist end
+	end
+	if best then teleportTo(best.CFrame * CFrame.new(0, 0, 4)) else notify("No players found") end
+end
+
+local function teleportCycle()
+	local list = livePlayers()
+	if #list == 0 then notify("No players found") return end
+	cycleIndex = (cycleIndex % #list) + 1
+	local target = list[cycleIndex]
+	teleportTo(getRoot(target).CFrame * CFrame.new(0, 0, 4))
+	notify("Teleported to " .. target.Name)
+end
+
+--------------------------------------------------------------------------
+-- Aimed gun fire: uses the confirmed WeaponShoot(weaponName, origin, direction)
+-- signature directly, no learn step needed. Origin uses your HumanoidRootPart
+-- as a stand-in for the real muzzle attachment, which is unconfirmed -- this
+-- may read wrong to the server if it checks origin plausibility against the
+-- equipped tool's actual muzzle. Target is the nearest live player's root.
+--------------------------------------------------------------------------
+local aimGunOn = false
+local gunRemoteCache = nil
+
+local function getGunRemote()
+	if gunRemoteCache and gunRemoteCache.Parent then return gunRemoteCache end
+	gunRemoteCache = game:GetService("ReplicatedStorage"):FindFirstChild(Config.GunRemoteName)
+	return gunRemoteCache
+end
+
+local function equippedGunName()
+	local character = localPlayer.Character
+	if not character then return nil end
+	for _, child in ipairs(character:GetChildren()) do
+		if child:IsA("Tool") then
+			for _, name in ipairs(Config.GunWeaponNames) do
+				if child.Name == name then return name end
+			end
+		end
+	end
+	return nil
+end
+
+local function fireGunAimed()
+	local remote = getGunRemote()
+	if not remote then
+		notify(Config.GunRemoteName .. " not found, is it renamed for this map?")
+		return
+	end
+	local weaponName = equippedGunName()
+	if not weaponName then
+		notify("Equip Ak47, Daemon or Deagle first")
+		return
+	end
+	local myRoot = getRoot(localPlayer)
+	if not myRoot then return end
+	local target, bestDist = nil, math.huge
+	for _, player in ipairs(livePlayers()) do
+		local root = getRoot(player)
+		local dist = (root.Position - myRoot.Position).Magnitude
+		if dist < bestDist then target, bestDist = root, dist end
+	end
+	if not target then return end
+	local origin = myRoot.Position -- assumption: real muzzle attachment unconfirmed
+	local direction = target.Position - origin
+	if direction.Magnitude < 0.01 then return end
+	recordResult("gun", pcall(remote.FireServer, remote, weaponName, origin, direction.Unit))
+end
+
+local function toggleAimGun()
+	aimGunOn = not aimGunOn
+	accumulators.gun = 0
+	failures.gun = 0
+	notify("Aimed gun: " .. (aimGunOn and "ON" or "OFF"))
+end
+
+connect(RunService.Heartbeat, function(dt)
+	if not aimGunOn then return end
+	accumulators.gun += dt
+	if accumulators.gun >= Config.GunInterval then
+		accumulators.gun = 0
+		fireGunAimed()
+	end
+end)
+
+local function savePosition()
+	local root = getRoot(localPlayer)
+	if root then savedCFrame = root.CFrame notify("Position saved") else notify("No character") end
+end
+
+local function returnPosition()
+	if savedCFrame then teleportTo(savedCFrame) else notify("No saved position") end
+end
+
+--------------------------------------------------------------------------
+-- Desync (gated until Config.DesyncFlag/DesyncOnValue are filled in)
+--------------------------------------------------------------------------
+local desyncOn = false
+local desyncRestoreValue = nil
+
+local function setDesync(on)
+	if on == desyncOn then return end
+	if not (Config.DesyncFlag and Config.DesyncOnValue ~= nil) then
+		notify("Desync gated: Config.DesyncFlag and DesyncOnValue are unset")
+		return
+	end
+	if not setfflag then notify("Executor has no setfflag") return end
+
+	local value
+	if on then
+		desyncRestoreValue = Config.DesyncOffValue
+		if desyncRestoreValue == nil and getfflag then
+			local ok, current = pcall(getfflag, Config.DesyncFlag)
+			if ok and current ~= nil and current ~= "" then desyncRestoreValue = current end
+		end
+		if desyncRestoreValue == nil then
+			notify("Desync refused: no known off value. Set Config.DesyncOffValue")
+			return
+		end
+		value = Config.DesyncOnValue
+	else
+		value = desyncRestoreValue
+	end
+
+	local ok, err = pcall(setfflag, Config.DesyncFlag, tostring(value))
+	if not ok then
+		warn("[Chaos] setfflag failed: " .. tostring(err))
+		return
+	end
+	desyncOn = on
+	notify("Desync: " .. (on and "ON" or "OFF"))
+end
+
+local function toggleDesync() setDesync(not desyncOn) end
+
+--------------------------------------------------------------------------
+-- Optimization (client-side, one-shot; rejoin to undo)
+--------------------------------------------------------------------------
+local optimizeActive = false
+
+local function disableEffect(inst)
+	if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+		or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") then
+		inst.Enabled = false
+		return true
+	end
+	return false
+end
+
+local function optimize()
+	pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+	Lighting.GlobalShadows = false
+	Lighting.FogEnd = 9e9
+	for _, effect in ipairs(Lighting:GetChildren()) do
+		if effect:IsA("PostEffect") then
+			effect.Enabled = false
+		elseif effect:IsA("Atmosphere") then -- Atmosphere has no Enabled property
+			effect.Density = 0
+			effect.Haze = 0
+		end
+	end
+	if not optimizeActive then
+		optimizeActive = true
+		-- Effects spawned later (hit sparks, blood) get disabled too.
+		connect(workspace.DescendantAdded, function(inst)
+			if alive and optimizeActive then disableEffect(inst) end
+		end)
+	end
+	task.spawn(function()
+		local disabled, processed = 0, 0
+		for _, inst in ipairs(workspace:GetDescendants()) do
+			if not alive then return end
+			if disableEffect(inst) then
+				disabled += 1
+			elseif inst:IsA("BasePart") and not inst:IsA("Terrain") then
+				inst.CastShadow = false
+			end
+			processed += 1
+			if processed % 500 == 0 then task.wait() end -- no single-frame freeze
+		end
+		notify(("Optimized: %d effects disabled, shadows off"):format(disabled))
+	end)
+end
+
+--------------------------------------------------------------------------
+-- Gun scan: lists every Tool and Remote reachable from the client.
+-- Client-side clones of tools usually will NOT work on the server.
+--------------------------------------------------------------------------
+local function scanGuns()
+	local roots = {
+		game:GetService("ReplicatedStorage"),
+		game:GetService("ReplicatedFirst"),
+		game:GetService("StarterPack"),
+		game:GetService("StarterPlayer"),
+		Lighting,
+		workspace,
+		localPlayer,
+	}
+	local seen = {}
+	local tools, remotes = 0, 0
+	for _, root in ipairs(roots) do
+		for _, inst in ipairs(root:GetDescendants()) do
+			if not seen[inst] then
+				seen[inst] = true
+				if inst:IsA("Tool") then
+					tools += 1
+					print("[Chaos] Tool: " .. inst:GetFullName())
+				elseif inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") then
+					remotes += 1
+					print(("[Chaos] %s: %s"):format(inst.ClassName, inst:GetFullName()))
+				end
+			end
+		end
+	end
+	notify(("Scan done: %d tools, %d remotes (see F9 console)"):format(tools, remotes))
+end
+
+--------------------------------------------------------------------------
+-- Remote log: counts every FireServer/InvokeServer while ON, then prints a
+-- summary (calls per remote, first call's arguments) when toggled OFF.
+-- Use it to find the gun remote and its argument layout.
+--------------------------------------------------------------------------
+local function describeValue(value)
+	local valueType = typeof(value)
+	if valueType == "Instance" then
+		local ok, name = pcall(value.GetFullName, value)
+		return ok and ("Instance<" .. name .. ">") or "Instance<?>"
+	elseif valueType == "string" then
+		return ("%q"):format(value)
+	elseif valueType == "table" then
+		return "table"
+	end
+	return valueType .. "<" .. tostring(value) .. ">"
+end
+
+local function toggleRemoteLog()
+	if not hasHook then
+		notify("Executor lacks hookmetamethod/getnamecallmethod/checkcaller/newcclosure")
+		return
+	end
+	if not logging then
+		logData = {}
+		logging = true
+		notify("Remote log ON: do the action, then toggle it OFF to print")
+		return
+	end
+	logging = false
+	local rows = {}
+	for remote, entry in pairs(logData) do
+		table.insert(rows, { remote = remote, entry = entry })
+	end
+	table.sort(rows, function(a, b) return a.entry.count > b.entry.count end)
+	for _, row in ipairs(rows) do
+		local parts = {}
+		for i = 1, row.entry.args.n do parts[i] = describeValue(row.entry.args[i]) end
+		print(("[Chaos] x%d %s %s(%s)"):format(
+			row.entry.count, row.remote:GetFullName(), row.entry.method, table.concat(parts, ", ")))
+	end
+	logData = {}
+	notify(("Remote log printed: %d remotes (see F9 console)"):format(#rows))
+end
+
+--------------------------------------------------------------------------
+-- Tool grabber: clones every Tool the client can see (ReplicatedStorage,
+-- ReplicatedFirst, StarterPack, Lighting) into the Backpack. This is
+-- client-side only; the server usually ignores such tools.
+--------------------------------------------------------------------------
+local function grabTools()
+	local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+	if not backpack then notify("No Backpack") return end
+	local have = {}
+	for _, tool in ipairs(backpack:GetChildren()) do have[tool.Name] = true end
+	local character = localPlayer.Character
+	if character then
+		for _, child in ipairs(character:GetChildren()) do
+			if child:IsA("Tool") then have[child.Name] = true end
+		end
+	end
+	local roots = {
+		game:GetService("ReplicatedStorage"),
+		game:GetService("ReplicatedFirst"),
+		game:GetService("StarterPack"),
+		Lighting,
+	}
+	local names = {}
+	for _, root in ipairs(roots) do
+		for _, inst in ipairs(root:GetDescendants()) do
+			if #names >= 50 then break end -- bound the count
+			if inst:IsA("Tool") and not have[inst.Name] then
+				local ok, copy = pcall(inst.Clone, inst)
+				if ok and copy then
+					copy.Parent = backpack
+					have[inst.Name] = true
+					table.insert(names, inst.Name)
+				end
+			end
+		end
+	end
+	if #names == 0 then
+		notify("No new tools found to grab")
+	else
+		print("[Chaos] Grabbed: " .. table.concat(names, ", "))
+		notify(("Grabbed %d tools (client-side, see F9 console)"):format(#names))
+	end
+end
+
+--------------------------------------------------------------------------
+-- UI: plain ScreenGui, draggable, touch friendly, no external libraries.
+--------------------------------------------------------------------------
+local COLORS = {
+	Panel = Color3.fromRGB(24, 24, 30),
+	Title = Color3.fromRGB(36, 36, 46),
+	Button = Color3.fromRGB(48, 48, 62),
+	On = Color3.fromRGB(46, 160, 90),
+	Text = Color3.fromRGB(235, 235, 240),
+}
+local PANEL_WIDTH, TITLE_HEIGHT = 230, 32
+
+local gui -- assigned below; unload() needs it
+
+local function unload()
+	if not alive then return end
+	alive = false
+	spamming.knife, spamming.dropkick = false, false
+	hitboxOn = false
+	restoreHitboxes()
+	setDesync(false)
+	for _, connection in ipairs(connections) do connection:Disconnect() end
+	table.clear(connections)
+	if gui then gui:Destroy() end
+	if env.ChaosUnload == unload then env.ChaosUnload = nil end
+	print("[Chaos] Unloaded (the namecall hook stays installed but passes through)")
+end
+env.ChaosUnload = unload
+
+local guiParent = (gethui and gethui()) or localPlayer:WaitForChild("PlayerGui")
+gui = Instance.new("ScreenGui")
+gui.Name = "ChaosPanel"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 100
+gui.Parent = guiParent
+
+local camera = workspace.CurrentCamera
+local viewport = camera and camera.ViewportSize or Vector2.new(800, 600)
+local expandedHeight = math.clamp(viewport.Y - 100, 160, 380) -- fits small phone screens
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(PANEL_WIDTH, expandedHeight)
+panel.Position = UDim2.fromOffset(20, 20)
+panel.BackgroundColor3 = COLORS.Panel
+panel.BorderSizePixel = 0
+panel.Parent = gui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+
+local titleBar = Instance.new("TextLabel")
+titleBar.Size = UDim2.new(1, 0, 0, TITLE_HEIGHT)
+titleBar.BackgroundColor3 = COLORS.Title
+titleBar.BorderSizePixel = 0
+titleBar.Text = "  Chaos Playground"
+titleBar.TextXAlignment = Enum.TextXAlignment.Left
+titleBar.TextColor3 = COLORS.Text
+titleBar.Font = Enum.Font.GothamBold
+titleBar.TextSize = 14
+titleBar.Parent = panel
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
+
+local function makeTitleButton(text, offsetFromRight)
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.fromOffset(28, 24)
+	button.Position = UDim2.new(1, offsetFromRight, 0, 4)
+	button.BackgroundColor3 = COLORS.Button
+	button.BorderSizePixel = 0
+	button.Text = text
+	button.TextColor3 = COLORS.Text
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 14
+	button.Parent = titleBar
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+	return button
+end
+
+local minimizeButton = makeTitleButton("-", -62)
+local closeButton = makeTitleButton("X", -32)
+
+local content = Instance.new("ScrollingFrame")
+content.Size = UDim2.new(1, -12, 1, -(TITLE_HEIGHT + 8))
+content.Position = UDim2.fromOffset(6, TITLE_HEIGHT + 4)
+content.BackgroundTransparency = 1
+content.BorderSizePixel = 0
+content.ScrollBarThickness = 4
+content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+content.CanvasSize = UDim2.new()
+content.Parent = panel
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 5)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = content
+
+-- Dragging (mouse and touch) from the title bar, clamped to the screen.
+do
+	local dragging, dragStart, startPos = false, nil, nil
+	connect(titleBar.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, input.Position, panel.Position
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			local current = workspace.CurrentCamera
+			local size = current and current.ViewportSize or viewport
+			local x = math.clamp(startPos.X.Offset + delta.X, 0, math.max(0, size.X - PANEL_WIDTH))
+			local y = math.clamp(startPos.Y.Offset + delta.Y, 0, math.max(0, size.Y - TITLE_HEIGHT - 40))
+			panel.Position = UDim2.fromOffset(x, y)
+		end
+	end)
+	connect(UserInputService.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+local order = 0
+local refreshers = {}
+
+local function refreshAll()
+	for _, refresh in ipairs(refreshers) do refresh() end
+end
+
+local function addButton(label, onClick, isOn)
+	order += 1
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(1, -6, 0, 30)
+	button.LayoutOrder = order
+	button.BackgroundColor3 = COLORS.Button
+	button.BorderSizePixel = 0
+	button.TextColor3 = COLORS.Text
+	button.Font = Enum.Font.Gotham
+	button.TextSize = 13
+	button.Text = label
+	button.Parent = content
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+	if isOn then
+		table.insert(refreshers, function()
+			local active = isOn()
+			button.BackgroundColor3 = active and COLORS.On or COLORS.Button
+			button.Text = label .. (active and "  [ON]" or "")
+		end)
+	end
+	connect(button.MouseButton1Click, function()
+		onClick()
+		refreshAll()
+	end)
+end
+
+local function addNumberBox(label, minimum, maximum, getValue, setValue)
+	order += 1
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -6, 0, 30)
+	row.LayoutOrder = order
+	row.BackgroundTransparency = 1
+	row.Parent = content
+
+	local text = Instance.new("TextLabel")
+	text.Size = UDim2.new(0.6, 0, 1, 0)
+	text.BackgroundTransparency = 1
+	text.Text = label
+	text.TextXAlignment = Enum.TextXAlignment.Left
+	text.TextColor3 = COLORS.Text
+	text.Font = Enum.Font.Gotham
+	text.TextSize = 13
+	text.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.4, 0, 1, 0)
+	box.Position = UDim2.fromScale(0.6, 0)
+	box.BackgroundColor3 = COLORS.Button
+	box.BorderSizePixel = 0
+	box.TextColor3 = COLORS.Text
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 13
+	box.ClearTextOnFocus = false
+	box.Text = tostring(getValue())
+	box.Parent = row
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+
+	connect(box.FocusLost, function()
+		local value = tonumber(box.Text)
+		if value and value == value and value >= minimum and value <= maximum then
+			setValue(value)
+		end
+		box.Text = tostring(getValue())
+	end)
+end
+
+local function addTextBox(label, getValue, setValue)
+	order += 1
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -6, 0, 30)
+	row.LayoutOrder = order
+	row.BackgroundTransparency = 1
+	row.Parent = content
+
+	local text = Instance.new("TextLabel")
+	text.Size = UDim2.new(0.4, 0, 1, 0)
+	text.BackgroundTransparency = 1
+	text.Text = label
+	text.TextXAlignment = Enum.TextXAlignment.Left
+	text.TextColor3 = COLORS.Text
+	text.Font = Enum.Font.Gotham
+	text.TextSize = 13
+	text.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.6, 0, 1, 0)
+	box.Position = UDim2.fromScale(0.4, 0)
+	box.BackgroundColor3 = COLORS.Button
+	box.BorderSizePixel = 0
+	box.TextColor3 = COLORS.Text
+	box.PlaceholderText = "unset"
+	box.PlaceholderColor3 = Color3.fromRGB(130, 130, 140)
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 12
+	box.ClearTextOnFocus = false
+	box.TextTruncate = Enum.TextTruncate.AtEnd
+	box.Text = getValue() ~= nil and tostring(getValue()) or ""
+	box.Parent = row
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+
+	connect(box.FocusLost, function()
+		local trimmed = box.Text:match("^%s*(.-)%s*$")
+		setValue(trimmed ~= "" and trimmed or nil)
+		box.Text = getValue() ~= nil and tostring(getValue()) or ""
+	end)
+end
+
+addButton("Learn Knife", function() startLearn("knife") end)
+addButton("Knife Spam", function() toggleSpam("knife") end, function() return spamming.knife end)
+addButton("Learn Drop Kick", function() startLearn("dropkick") end)
+addButton("Drop Kick Spam", function() toggleSpam("dropkick") end, function() return spamming.dropkick end)
+addButton("Aimed Gun (Ak47/Daemon/Deagle)", toggleAimGun, function() return aimGunOn end)
+addButton("Learn Other Gun (Z)", function() startLearn("gun") end)
+addButton("Learned Gun Spam", function() toggleSpam("gun") end, function() return spamming.gun end)
+addButton("Hitbox", toggleHitbox, function() return hitboxOn end)
+addButton("Desync", toggleDesync, function() return desyncOn end)
+addButton("Optimize", optimize, function() return optimizeActive end)
+addButton("Scan Guns", scanGuns)
+addButton("Grab Tools", grabTools)
+addButton("Remote Log", toggleRemoteLog, function() return logging end)
+addButton("TP Nearest", teleportNearest)
+addButton("TP Next Player", teleportCycle)
+addButton("Save Position", savePosition)
+addButton("Return To Position", returnPosition)
+addNumberBox("Spam interval (s)", 0.01, 5,
+	function() return Config.SpamInterval end,
+	function(value) Config.SpamInterval = value end)
+addNumberBox("Hitbox size", 1, 2047,
+	function() return Config.HitboxSize.X end,
+	function(value) Config.HitboxSize = Vector3.new(value, value, value) end)
+addNumberBox("Gun interval (s)", 0.01, 5,
+	function() return Config.GunInterval end,
+	function(value) Config.GunInterval = value end)
+
+-- Desync fields stay empty (unset) until you enter values you've verified.
+local function editDesyncField(field)
+	return function(value)
+		if desyncOn then
+			notify("Turn desync off before editing its fields")
+			return
+		end
+		Config[field] = value
+	end
+end
+addTextBox("Desync flag", function() return Config.DesyncFlag end, editDesyncField("DesyncFlag"))
+addTextBox("Desync on", function() return Config.DesyncOnValue end, editDesyncField("DesyncOnValue"))
+addTextBox("Desync off", function() return Config.DesyncOffValue end, editDesyncField("DesyncOffValue"))
+
+-- Keep button states in sync when hotkeys or timeouts change them.
+task.spawn(function()
+	while alive and gui.Parent do
+		refreshAll()
+		task.wait(0.25)
+	end
+end)
+
+local minimized = false
+connect(minimizeButton.MouseButton1Click, function()
+	minimized = not minimized
+	content.Visible = not minimized
+	panel.Size = UDim2.fromOffset(PANEL_WIDTH, minimized and TITLE_HEIGHT or expandedHeight)
+end)
+
+-- Close = full unload: features off, hitboxes restored, hotkeys disconnected.
+connect(closeButton.MouseButton1Click, unload)
+
+--------------------------------------------------------------------------
+-- Hotkeys
+--------------------------------------------------------------------------
+local K = Config.Keys
+connect(UserInputService.InputBegan, function(input, processed)
+	if processed then return end -- typing in chat or a TextBox
+	local key = input.KeyCode
+	if key == K.LearnKnife then startLearn("knife")
+	elseif key == K.ToggleKnife then toggleSpam("knife")
+	elseif key == K.LearnDropKick then startLearn("dropkick")
+	elseif key == K.ToggleDropKick then toggleSpam("dropkick")
+	elseif key == K.ToggleHitbox then toggleHitbox()
+	elseif key == K.Optimize then optimize()
+	elseif key == K.ToggleDesync then toggleDesync()
+	elseif key == K.ScanGuns then scanGuns()
+	elseif key == K.TeleportNearest then teleportNearest()
+	elseif key == K.TeleportCycle then teleportCycle()
+	elseif key == K.SavePosition then savePosition()
+	elseif key == K.ReturnPosition then returnPosition()
+	elseif key == K.LearnGun then startLearn("gun") -- fallback: capture a gun not in GunWeaponNames
+	elseif key == K.ToggleGun then toggleAimGun()
+	elseif key == K.ToggleRemoteLog then toggleRemoteLog()
+	elseif key == K.GrabTools then grabTools()
+	end
+end)
+
+notify("Loaded. Panel is on screen; hotkeys F1-F8, T/Y/G/H, Z/X gun, L remote log, B grab tools")
